@@ -1,21 +1,87 @@
+version: "3.8"
+
 services:
+  # ===== MySQL Database =====
   db:
     image: mysql:8.4
+    container_name: py-agent-db
     environment:
       MYSQL_ROOT_PASSWORD: root
       MYSQL_DATABASE: agent_db
+      MYSQL_CHARSET: utf8mb4
+      MYSQL_COLLATION: utf8mb4_unicode_ci
     ports:
       - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - agent-network
 
+  # ===== LocalStack (AWS Services) =====
   localstack:
     image: localstack/localstack
+    container_name: py-agent-localstack
     ports:
       - "4566:4566"
     environment:
       - SERVICES=s3,sqs
+      - DEBUG=1
+      - DATA_DIR=/tmp/localstack/data
+    volumes:
+      - "${TMPDIR:-.}/.localstack:/tmp/localstack"
+      - "/var/run/docker.sock:/var/run/docker.sock"
+    networks:
+      - agent-network
 
+  # ===== Jaeger (Distributed Tracing) =====
   jaeger:
-    image: jaegertracing/all-in-one
+    image: jaegertracing/all-in-one:latest
+    container_name: py-agent-jaeger
     ports:
-      - "16686:16686" # Dashboard
-      - "4317:4317"  # OTLP gRPC
+      - "16686:16686"  # Dashboard
+      - "4317:4317"    # OTLP gRPC (lo que usa OpenTelemetry)
+      - "4318:4318"    # OTLP HTTP
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+    networks:
+      - agent-network
+
+  # ===== FastAPI Application =====
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: py-agent-app
+    ports:
+      - "8000:8000"
+    environment:
+      ENVIRONMENT: development
+      DEBUG: "True"
+      DATABASE_URL: mysql://root:root@db:3306/agent_db
+      JAEGER_HOST: jaeger
+      JAEGER_PORT: 4317
+      LOG_LEVEL: INFO
+    depends_on:
+      db:
+        condition: service_healthy
+      jaeger:
+        condition: service_started
+    volumes:
+      - .:/app
+    command: >
+      bash -c "pip install -e . && 
+               uvicorn main:app --host 0.0.0.0 --port 8000 --reload"
+    networks:
+      - agent-network
+
+volumes:
+  mysql_data:
+
+networks:
+  agent-network:
+    driver: bridge
